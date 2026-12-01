@@ -416,7 +416,10 @@ pub trait RedfishClientPool: Send + Sync + 'static {
             // Any other error propagates.
             //
             // https://docs.nvidia.com/dgx/dgxh100-user-guide/redfish-api-supp.html
-            RedfishVendor::AMI | RedfishVendor::LenovoAMI | RedfishVendor::LenovoGB300 => {
+            RedfishVendor::AMI
+            | RedfishVendor::LenovoAMI
+            | RedfishVendor::LenovoGB300
+            | RedfishVendor::GigaComputingAMI => {
                 match client
                     .change_password(curr_user.as_str(), new_password.as_str())
                     .await

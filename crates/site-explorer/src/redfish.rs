@@ -947,7 +947,10 @@ async fn fetch_system(client: &dyn Redfish) -> Result<FetchedSystem, EndpointExp
             },
             pcie_devices,
             base_mac,
-            power_state: system.power_state.into_model(),
+            power_state: system
+                .power_state
+                .unwrap_or(libredfish::PowerState::Unknown)
+                .into_model(),
             sku: system.sku,
             boot_order,
             serial_console_ssh_port: None,

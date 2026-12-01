@@ -178,6 +178,14 @@ struct RedfishSimHostState {
     /// Per-host so one host's boot-order state can't flip another host's
     /// `is_boot_order_setup` check.
     is_boot_order_setup: Option<bool>,
+    /// What `is_force_restart_warm` reports. A host that is not warm accepts
+    /// `Some` in the `_with_disk` boot-order calls.
+    force_restart_warm: bool,
+    /// Whether the disk is in the boot order now.
+    disk_boot: bool,
+    /// Disk boot staged by `set_boot_order_dpu_first_with_disk`; the next
+    /// power-on applies it.
+    pending_disk_boot: Option<bool>,
 }
 
 impl Default for RedfishSimHostState {
@@ -191,6 +199,9 @@ impl Default for RedfishSimHostState {
             // de-enumeration, see the boot order configure normally.
             http_dev1_enabled: true,
             is_boot_order_setup: None,
+            force_restart_warm: true,
+            disk_boot: true,
+            pending_disk_boot: None,
         }
     }
 }
@@ -317,6 +328,20 @@ impl RedfishSim {
         for host_state in state.hosts.values_mut() {
             host_state.is_boot_order_setup = Some(ready);
         }
+    }
+
+    /// Set what `is_force_restart_warm` reports for `host`, which must already
+    /// have a client.
+    pub fn set_force_restart_warm(&self, host: &str, warm: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.hosts.get_mut(host).unwrap().force_restart_warm = warm;
+    }
+
+    /// Whether `host` has the disk in its boot order now. `None` for a host
+    /// without a client.
+    pub fn disk_boot(&self, host: &str) -> Option<bool> {
+        let state = self.state.lock().unwrap();
+        state.hosts.get(host).map(|host_state| host_state.disk_boot)
     }
 
     /// Model a NIC-mode reboot de-enumerating the BlueField: the `HttpDev1`
@@ -677,6 +702,11 @@ impl Redfish for RedfishSimClient {
             let mut state = self.state.lock().unwrap();
             let host_state = state.hosts.get_mut(&self._host).unwrap();
             host_state.power = power_state;
+            if power_state == PowerState::On
+                && let Some(disk_boot) = host_state.pending_disk_boot.take()
+            {
+                host_state.disk_boot = disk_boot;
+            }
             host_state.actions.push(RedfishSimAction::Power(action));
             Ok(())
         })
@@ -1675,6 +1705,10 @@ impl Redfish for RedfishSimClient {
                 task_status: None,
                 task_monitor: None,
                 percent_complete: None,
+                start_time: None,
+                end_time: None,
+                payload: None,
+                hide_payload: None,
             })
         })
     }
@@ -1969,8 +2003,12 @@ impl Redfish for RedfishSimClient {
 
     fn get_boss_controller<'a>(
         &'a self,
-    ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
-        Box::pin(async move { Ok(self.state.lock().unwrap().boss_controller_id.clone()) })
+    ) -> libredfish::RedfishFuture<'a, Result<Option<libredfish::BossController>, RedfishError>>
+    {
+        Box::pin(async move {
+            let id = self.state.lock().unwrap().boss_controller_id.clone();
+            Ok(id.map(|id| libredfish::BossController { id, drives: None }))
+        })
     }
 
     fn decommission_storage_controller<'a>(
@@ -2006,6 +2044,55 @@ impl Redfish for RedfishSimClient {
                 boot_interface_mac: boot_interface_ref_to_string(boot_interface),
             });
             Ok(is_boot_order_setup)
+        })
+    }
+
+    fn is_force_restart_warm<'a>(
+        &'a self,
+    ) -> libredfish::RedfishFuture<'a, Result<bool, RedfishError>> {
+        Box::pin(
+            async move { Ok(self.state.lock().unwrap().hosts[&self._host].force_restart_warm) },
+        )
+    }
+
+    fn set_boot_order_dpu_first_with_disk<'a>(
+        &'a self,
+        boot_interface: libredfish::BootInterfaceRef<'a>,
+        enable_disk_boot: Option<bool>,
+    ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+        let Some(enable) = enable_disk_boot else {
+            return self.set_boot_order_dpu_first(boot_interface);
+        };
+        Box::pin(async move {
+            if self.state.lock().unwrap().hosts[&self._host].force_restart_warm {
+                return Err(RedfishError::NotSupported(
+                    "set_boot_order_dpu_first_with_disk".to_string(),
+                ));
+            }
+            let jid = self.set_boot_order_dpu_first(boot_interface).await?;
+            let mut state = self.state.lock().unwrap();
+            state.hosts.get_mut(&self._host).unwrap().pending_disk_boot = Some(enable);
+            Ok(jid)
+        })
+    }
+
+    fn is_boot_order_setup_with_disk<'a>(
+        &'a self,
+        boot_interface: libredfish::BootInterfaceRef<'a>,
+        enable_disk_boot: Option<bool>,
+    ) -> libredfish::RedfishFuture<'a, Result<bool, RedfishError>> {
+        let Some(enable) = enable_disk_boot else {
+            return self.is_boot_order_setup(boot_interface);
+        };
+        Box::pin(async move {
+            if self.state.lock().unwrap().hosts[&self._host].force_restart_warm {
+                return Err(RedfishError::NotSupported(
+                    "is_boot_order_setup_with_disk".to_string(),
+                ));
+            }
+            let is_boot_order_setup = self.is_boot_order_setup(boot_interface).await?;
+            let disk_boot = self.state.lock().unwrap().hosts[&self._host].disk_boot;
+            Ok(is_boot_order_setup && disk_boot == enable)
         })
     }
 
@@ -2078,11 +2165,11 @@ impl Redfish for RedfishSimClient {
                     spdm: Some(libredfish::model::component_integrity::SPDMData {
                         identity_authentication:
                             libredfish::model::component_integrity::IdentityAuthentication { responder_authentication: libredfish::model::component_integrity::ResponderAuthentication {
-                                component_certificate: ODataId {
+                                component_certificate: Some(ODataId {
                                     odata_id:
                                         "/redfish/v1/Chassis/ERoT_BMC_0/Certificates/CertChain"
                                             .to_string(),
-                                },
+                                }),
                             } },
                         requester: ODataId {
                             odata_id: "/redfish/v1/Managers/BMC_0".to_string(),
@@ -2091,7 +2178,7 @@ impl Redfish for RedfishSimClient {
                     actions: Some(libredfish::model::component_integrity::SPDMActions {
                         get_signed_measurements: Some(
                             libredfish::model::component_integrity::SPDMGetSignedMeasurements {
-                                action_info: "/redfish/v1/ComponentIntegrity/ERoT_BMC_0/SPDMGetSignedMeasurementsActionInfo".to_string(),
+                                action_info: Some("/redfish/v1/ComponentIntegrity/ERoT_BMC_0/SPDMGetSignedMeasurementsActionInfo".to_string()),
                                 target: "/redfish/v1/ComponentIntegrity/ERoT_BMC_0/Actions/ComponentIntegrity.SPDMGetSignedMeasurements".to_string(),
                             },
                         ),
@@ -2112,11 +2199,11 @@ impl Redfish for RedfishSimClient {
                     spdm: Some(libredfish::model::component_integrity::SPDMData {
                         identity_authentication:
                             libredfish::model::component_integrity::IdentityAuthentication { responder_authentication: libredfish::model::component_integrity::ResponderAuthentication {
-                                component_certificate: ODataId {
+                                component_certificate: Some(ODataId {
                                     odata_id:
                                         "/redfish/v1/Chassis/HGX_IRoT_GPU_0/Certificates/CertChain"
                                             .to_string(),
-                                },
+                                }),
                             } },
                         requester: ODataId {
                             odata_id: "/redfish/v1/Managers/BMC_0".to_string(),
@@ -2125,7 +2212,7 @@ impl Redfish for RedfishSimClient {
                     actions: Some(libredfish::model::component_integrity::SPDMActions {
                         get_signed_measurements: Some(
                             libredfish::model::component_integrity::SPDMGetSignedMeasurements {
-                                action_info: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_0/SPDMGetSignedMeasurementsActionInfo".to_string(),
+                                action_info: Some("/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_0/SPDMGetSignedMeasurementsActionInfo".to_string()),
                                 target: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_0/Actions/ComponentIntegrity.SPDMGetSignedMeasurements".to_string(),
                             },
                         ),
@@ -2146,11 +2233,11 @@ impl Redfish for RedfishSimClient {
                     spdm: Some(libredfish::model::component_integrity::SPDMData {
                         identity_authentication:
                             libredfish::model::component_integrity::IdentityAuthentication { responder_authentication: libredfish::model::component_integrity::ResponderAuthentication {
-                                component_certificate: ODataId {
+                                component_certificate: Some(ODataId {
                                     odata_id:
                                         "/redfish/v1/Chassis/HGX_IRoT_GPU_1/Certificates/CertChain"
                                             .to_string(),
-                                },
+                                }),
                             } },
                         requester: ODataId {
                             odata_id: "/redfish/v1/Managers/BMC_0".to_string(),
@@ -2159,7 +2246,7 @@ impl Redfish for RedfishSimClient {
                     actions: Some(libredfish::model::component_integrity::SPDMActions {
                         get_signed_measurements: Some(
                             libredfish::model::component_integrity::SPDMGetSignedMeasurements {
-                                action_info: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/SPDMGetSignedMeasurementsActionInfo".to_string(),
+                                action_info: Some("/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/SPDMGetSignedMeasurementsActionInfo".to_string()),
                                 target: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/Actions/ComponentIntegrity.SPDMGetSignedMeasurements".to_string(),
                             },
                         ),
@@ -2180,11 +2267,11 @@ impl Redfish for RedfishSimClient {
                     spdm: Some(libredfish::model::component_integrity::SPDMData {
                         identity_authentication:
                             libredfish::model::component_integrity::IdentityAuthentication { responder_authentication: libredfish::model::component_integrity::ResponderAuthentication {
-                                component_certificate: ODataId {
+                                component_certificate: Some(ODataId {
                                     odata_id:
                                         "/redfish/v1/Chassis/HGX_IRoT_GPU_2/Certificates/CertChain"
                                             .to_string(),
-                                },
+                                }),
                             } },
                         requester: ODataId {
                             odata_id: "/redfish/v1/Managers/BMC_0".to_string(),
@@ -2193,7 +2280,7 @@ impl Redfish for RedfishSimClient {
                     actions: Some(libredfish::model::component_integrity::SPDMActions {
                         get_signed_measurements: Some(
                             libredfish::model::component_integrity::SPDMGetSignedMeasurements {
-                                action_info: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_2/SPDMGetSignedMeasurementsActionInfo".to_string(),
+                                action_info: Some("/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_2/SPDMGetSignedMeasurementsActionInfo".to_string()),
                                 target: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_2/Actions/ComponentIntegrity.SPDMGetSignedMeasurements".to_string(),
                             },
                         ),
@@ -2214,11 +2301,11 @@ impl Redfish for RedfishSimClient {
                     spdm: Some(libredfish::model::component_integrity::SPDMData {
                         identity_authentication:
                             libredfish::model::component_integrity::IdentityAuthentication { responder_authentication: libredfish::model::component_integrity::ResponderAuthentication {
-                                component_certificate: ODataId {
+                                component_certificate: Some(ODataId {
                                     odata_id:
                                         "/redfish/v1/Chassis/HGX_IRoT_GPU_1/Certificates/CertChain"
                                             .to_string(),
-                                },
+                                }),
                             } },
                         requester: ODataId {
                             odata_id: "/redfish/v1/Managers/BMC_0".to_string(),
@@ -2227,7 +2314,7 @@ impl Redfish for RedfishSimClient {
                     actions: Some(libredfish::model::component_integrity::SPDMActions {
                         get_signed_measurements: Some(
                             libredfish::model::component_integrity::SPDMGetSignedMeasurements {
-                                action_info: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/SPDMGetSignedMeasurementsActionInfo".to_string(),
+                                action_info: Some("/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/SPDMGetSignedMeasurementsActionInfo".to_string()),
                                 target: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/Actions/ComponentIntegrity.SPDMGetSignedMeasurements".to_string(),
                             },
                         ),
@@ -2248,11 +2335,11 @@ impl Redfish for RedfishSimClient {
                     spdm: Some(libredfish::model::component_integrity::SPDMData {
                         identity_authentication:
                             libredfish::model::component_integrity::IdentityAuthentication { responder_authentication: libredfish::model::component_integrity::ResponderAuthentication {
-                                component_certificate: ODataId {
+                                component_certificate: Some(ODataId {
                                     odata_id:
                                         "/redfish/v1/Chassis/HGX_IRoT_GPU_1/Certificates/CertChain"
                                             .to_string(),
-                                },
+                                }),
                             } },
                         requester: ODataId {
                             odata_id: "/redfish/v1/Managers/BMC_0".to_string(),
@@ -2261,7 +2348,7 @@ impl Redfish for RedfishSimClient {
                     actions: Some(libredfish::model::component_integrity::SPDMActions {
                         get_signed_measurements: Some(
                             libredfish::model::component_integrity::SPDMGetSignedMeasurements {
-                                action_info: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/SPDMGetSignedMeasurementsActionInfo".to_string(),
+                                action_info: Some("/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/SPDMGetSignedMeasurementsActionInfo".to_string()),
                                 target: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/Actions/ComponentIntegrity.SPDMGetSignedMeasurements".to_string(),
                             },
                         ),
@@ -2282,11 +2369,11 @@ impl Redfish for RedfishSimClient {
                     spdm: Some(libredfish::model::component_integrity::SPDMData {
                         identity_authentication:
                             libredfish::model::component_integrity::IdentityAuthentication { responder_authentication: libredfish::model::component_integrity::ResponderAuthentication {
-                                component_certificate: ODataId {
+                                component_certificate: Some(ODataId {
                                     odata_id:
                                         "/redfish/v1/Chassis/HGX_IRoT_GPU_1/Certificates/CertChain"
                                             .to_string(),
-                                },
+                                }),
                             } },
                         requester: ODataId {
                             odata_id: "/redfish/v1/Managers/BMC_0".to_string(),
@@ -2295,7 +2382,7 @@ impl Redfish for RedfishSimClient {
                     actions: Some(libredfish::model::component_integrity::SPDMActions {
                         get_signed_measurements: Some(
                             libredfish::model::component_integrity::SPDMGetSignedMeasurements {
-                                action_info: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/SPDMGetSignedMeasurementsActionInfo".to_string(),
+                                action_info: Some("/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/SPDMGetSignedMeasurementsActionInfo".to_string()),
                                 target: "/redfish/v1/ComponentIntegrity/HGX_IRoT_GPU_1/Actions/ComponentIntegrity.SPDMGetSignedMeasurements".to_string(),
                             },
                         ),

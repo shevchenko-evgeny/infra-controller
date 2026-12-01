@@ -531,6 +531,19 @@ pub(in crate::tests) async fn handle_delete_post_bootingwithdiscoveryimage(
     env: &TestEnv,
     mh: &TestManagedHost,
 ) {
+    handle_delete_until_discovered(env, mh).await;
+
+    env.run_machine_state_controller_iteration_until_state_matches(
+        &mh.host().id,
+        3,
+        ManagedHostState::Ready,
+    )
+    .await;
+}
+
+/// Advances a release from `BootingWithDiscoveryImage` to `HostInit/Discovered`
+/// and reports the host reboot that `Discovered` waits for.
+pub(in crate::tests) async fn handle_delete_until_discovered(env: &TestEnv, mh: &TestManagedHost) {
     let mut txn = env.pool.begin().await.unwrap();
     let machine = mh.host().db_machine(&mut txn).await;
     db::machine::update_reboot_time(&machine, &mut txn)
@@ -650,13 +663,6 @@ pub(in crate::tests) async fn handle_delete_post_bootingwithdiscoveryimage(
         .await
         .unwrap();
     txn.commit().await.unwrap();
-
-    env.run_machine_state_controller_iteration_until_state_matches(
-        &mh.host().id,
-        3,
-        ManagedHostState::Ready,
-    )
-    .await;
 }
 
 #[allow(dead_code)]

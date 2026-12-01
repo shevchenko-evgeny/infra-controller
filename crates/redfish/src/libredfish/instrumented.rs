@@ -320,7 +320,7 @@ impl Redfish for InstrumentedRedfish {
         fn set_host_rshim<'a>(&'a self, enabled: EnabledDisabled) -> ();
         fn get_host_rshim<'a>(&'a self) -> Option<EnabledDisabled>;
         fn set_idrac_lockdown<'a>(&'a self, enabled: EnabledDisabled) -> ();
-        fn get_boss_controller<'a>(&'a self) -> Option<String>;
+        fn get_boss_controller<'a>(&'a self) -> Option<libredfish::BossController>;
         fn decommission_storage_controller<'a>(
             &'a self,
             controller_id: &'a str,
@@ -331,6 +331,17 @@ impl Redfish for InstrumentedRedfish {
             volume_name: &'a str,
         ) -> Option<String>;
         fn is_boot_order_setup<'a>(&'a self, boot_interface: BootInterfaceRef<'a>) -> bool;
+        fn is_force_restart_warm<'a>(&'a self) -> bool;
+        fn set_boot_order_dpu_first_with_disk<'a>(
+            &'a self,
+            boot_interface: BootInterfaceRef<'a>,
+            enable_disk_boot: Option<bool>,
+        ) -> Option<String>;
+        fn is_boot_order_setup_with_disk<'a>(
+            &'a self,
+            boot_interface: BootInterfaceRef<'a>,
+            enable_disk_boot: Option<bool>,
+        ) -> bool;
         fn get_component_integrities<'a>(&'a self) -> ComponentIntegrities;
         fn get_firmware_for_component<'a>(
             &'a self,
@@ -474,6 +485,16 @@ mod tests {
             ),
             1,
         );
+    }
+
+    #[tokio::test]
+    async fn is_force_restart_warm_reaches_the_wrapped_client() {
+        let sim = RedfishSim::default();
+        let client = sim_client(&sim).await;
+        sim.set_force_restart_warm("localhost", false);
+
+        // The trait default answers `true` without asking the client.
+        assert!(!client.is_force_restart_warm().await.unwrap());
     }
 
     #[tokio::test]

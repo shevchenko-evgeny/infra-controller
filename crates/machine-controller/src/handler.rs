@@ -149,9 +149,9 @@ use helpers::{
 };
 use host_boot_config::{
     HostBootConfigCheckOutcome, HostBootConfigDecision, HostBootConfigDpuFreshness,
-    HostBootConfigOutcome, HostBootConfigStage, check_host_boot_config, decide_host_boot_config,
-    initial_set_boot_order_info, inspect_host_boot_config, run_host_boot_config_stage,
-    should_skip_boot_order_remediation,
+    HostBootConfigOutcome, HostBootConfigStage, boot_disk_target, check_host_boot_config,
+    decide_host_boot_config, initial_set_boot_order_info, inspect_host_boot_config,
+    run_host_boot_config_stage, should_skip_boot_order_remediation,
 };
 use state_controller::db_write_batch::DbWriteBatch;
 
@@ -1493,6 +1493,7 @@ impl MachineStateHandler {
                                 .get_boss_controller()
                                 .await
                                 .map_err(|e| redfish_error("get_boss_controller", e))?
+                                .map(|controller| controller.id)
                         {
                             let secure_erase_boss_state = match cleanup_context {
                                 CleanupContext::Deprovision => SecureEraseBossState::UnlockHost,
@@ -13014,9 +13015,10 @@ async fn set_boot_order_dpu_first_and_handle_no_dpu_error(
     redfish_client: &dyn Redfish,
     boot_interface: &BootInterfaceTarget,
     expected_dpu_count: usize,
+    enable_disk_boot: Option<bool>,
 ) -> Result<Option<String>, RedfishError> {
     let setup_result = boot_interface
-        .run(|bi| redfish_client.set_boot_order_dpu_first(bi))
+        .run(|bi| redfish_client.set_boot_order_dpu_first_with_disk(bi, enable_disk_boot))
         .await;
     handle_no_dpu_error(setup_result, expected_dpu_count, "set_boot_order_dpu_first")
 }
@@ -13560,6 +13562,39 @@ async fn handle_instance_host_platform_config(
                     .map_err(|e| redfish_error("lockdown_bmc", e))?;
             }
 
+            if boot_disk_target(redfish_client.as_ref(), mh_snapshot).await? == Some(false)
+                && let Some(desired_boot_interface) =
+                    &mh_snapshot.host_snapshot.config.desired_boot_interface
+            {
+                // Disk boot is off. A pending generation sends the host
+                // through BootConfiguring, which turns it back on before
+                // Ready.
+                let mut txn = ctx.services.db_pool.begin().await?;
+                let reopened = db::machine_desired_boot_interface::try_reopen_after_observed_drift(
+                    txn.as_mut(),
+                    &mh_snapshot.host_snapshot.id.try_into()?,
+                    desired_boot_interface,
+                )
+                .await?;
+                if reopened.is_none()
+                    && mh_snapshot
+                        .host_snapshot
+                        .pending_boot_interface_config_version()
+                        .is_none()
+                {
+                    // The generation changed after this snapshot was loaded
+                    // and may not be pending. Retry on a fresh snapshot.
+                    return Ok(StateHandlerOutcome::wait(
+                        "Desired boot interface changed; retrying the disk boot restore marker"
+                            .to_string(),
+                    ));
+                }
+                return Ok(StateHandlerOutcome::transition(ManagedHostState::Assigned {
+                    instance_state: InstanceState::WaitingForDpusToUp,
+                })
+                .with_txn(txn));
+            }
+
             InstanceState::WaitingForDpusToUp
         }
         HostPlatformConfigurationState::FactoryResetBmc { .. } => {
@@ -13593,6 +13628,7 @@ async fn set_host_boot_order(
 ) -> Result<SetBootOrderOutcome, StateHandlerError> {
     let boot_interface_resolution =
         resolve_boot_interface_for_step(ctx, mh_snapshot, explicit_target).await?;
+    let enable_disk_boot = boot_disk_target(redfish_client, mh_snapshot).await?;
     match set_boot_order_info.set_boot_order_state {
         SetBootOrderState::SetBootOrder => {
             // There used to be a `force_dpu_nic_mode`-gated short-circuit
@@ -13659,7 +13695,7 @@ async fn set_host_boot_order(
             // with. If the boot order is already set too, there's nothing to
             // re-apply: go straight to verification.
             let is_boot_order_setup = boot_interface
-                .run(|bi| redfish_client.is_boot_order_setup(bi))
+                .run(|bi| redfish_client.is_boot_order_setup_with_disk(bi, enable_disk_boot))
                 .await
                 .map_err(|e| redfish_error("is_boot_order_setup", e))?;
 
@@ -13679,6 +13715,7 @@ async fn set_host_boot_order(
                 redfish_client,
                 &boot_interface,
                 mh_snapshot.host_snapshot.associated_dpu_machine_ids().len(),
+                enable_disk_boot,
             )
             .await
             {
@@ -14103,7 +14140,7 @@ async fn set_host_boot_order(
             }
 
             let boot_order_configured = boot_interface
-                .run(|bi| redfish_client.is_boot_order_setup(bi))
+                .run(|bi| redfish_client.is_boot_order_setup_with_disk(bi, enable_disk_boot))
                 .await
                 .map_err(|e| redfish_error("is_boot_order_setup", e))?;
 
