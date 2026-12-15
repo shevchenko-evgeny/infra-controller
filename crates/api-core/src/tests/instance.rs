@@ -1699,6 +1699,132 @@ async fn test_instance_release_waits_for_primary_dpu_network_health_before_disco
     );
 }
 
+/// Runs the state controller with fresh DPU observations until `done`,
+/// and returns the state from before the iteration that reached it.
+async fn advance_state_until(
+    env: &TestEnv,
+    mh: &TestManagedHost,
+    done: impl Fn(&ManagedHostState) -> bool,
+) -> ManagedHostState {
+    let mut txn = env.db_txn().await;
+    let mut state = mh.host().db_machine(&mut txn).await.current_state().clone();
+    txn.commit().await.unwrap();
+    for _ in 0..30 {
+        mh.network_configured(env).await;
+        env.run_machine_state_controller_iteration().await;
+        let mut txn = env.db_txn().await;
+        let next = mh.host().db_machine(&mut txn).await.current_state().clone();
+        txn.commit().await.unwrap();
+        if done(&next) {
+            return state;
+        }
+        state = next;
+    }
+    panic!("state condition not reached; state is {state:?}");
+}
+
+/// Where `ForceRestart` also resets the DPU, release takes the disk out of the
+/// boot order before its first reset, and the host returns to `Ready` only
+/// after `BootConfiguring` has put it back.
+#[crate::sqlx_test]
+async fn test_instance_release_disables_disk_boot_until_boot_configuring(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
+    let env = create_test_env(pool).await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let mh = create_managed_host(&env).await;
+    let instance = mh
+        .instance_builer(&env)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+
+    let mut txn = env.db_txn().await;
+    let host_bmc = mh.host().bmc_ip(&mut txn).await.unwrap().to_string();
+    txn.commit().await.unwrap();
+    env.redfish_sim.set_force_restart_warm(&host_bmc, false);
+
+    env.api
+        .release_instance(tonic::Request::new(InstanceReleaseRequest {
+            id: Some(instance.id),
+            issue: None,
+            is_repair_tenant: None,
+            delete_attribution: None,
+        }))
+        .await
+        .expect("Delete instance failed.");
+
+    let before_waiting_for_dpus = advance_state_until(&env, &mh, |state| {
+        matches!(
+            state,
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::WaitingForDpusToUp,
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        before_waiting_for_dpus,
+        ManagedHostState::Assigned {
+            instance_state: InstanceState::HostPlatformConfiguration {
+                platform_config_state: model::machine::HostPlatformConfigurationState::LockHost,
+            },
+        },
+    );
+    assert_eq!(env.redfish_sim.disk_boot(&host_bmc), Some(false));
+    let mut txn = env.db_txn().await;
+    assert!(
+        mh.host()
+            .db_machine(&mut txn)
+            .await
+            .pending_boot_interface_config_version()
+            .is_some(),
+        "a host with disk boot off must stay unallocatable until BootConfiguring restores it",
+    );
+    txn.commit().await.unwrap();
+
+    advance_state_until(&env, &mh, |state| {
+        matches!(
+            state,
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::BootingWithDiscoveryImage { .. },
+            }
+        )
+    })
+    .await;
+    common::api_fixtures::instance::handle_delete_until_discovered(&env, &mh).await;
+    assert_eq!(
+        env.redfish_sim.disk_boot(&host_bmc),
+        Some(false),
+        "cleanup and validation must run with disk boot off",
+    );
+
+    let before_ready =
+        advance_state_until(&env, &mh, |state| matches!(state, ManagedHostState::Ready)).await;
+    assert!(
+        matches!(
+            before_ready,
+            ManagedHostState::BootConfiguring {
+                boot_config_state: model::machine::ReadyBootConfigState::LockHost { .. },
+                ..
+            }
+        ),
+        "{before_ready:?}",
+    );
+    assert_eq!(env.redfish_sim.disk_boot(&host_bmc), Some(true));
+    let mut txn = env.db_txn().await;
+    assert_eq!(
+        mh.host()
+            .db_machine(&mut txn)
+            .await
+            .pending_boot_interface_config_version(),
+        None,
+    );
+    txn.commit().await.unwrap();
+}
+
 #[crate::sqlx_test]
 async fn test_instance_deletion_is_idempotent(_: PgPoolOptions, options: PgConnectOptions) {
     let pool = PgPoolOptions::new().connect_with(options).await.unwrap();

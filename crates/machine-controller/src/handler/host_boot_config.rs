@@ -34,7 +34,8 @@ use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
 use libredfish::Redfish;
 use model::machine::{
-    BiosConfigInfo, ManagedHostStateSnapshot, SetBootOrderInfo, SetBootOrderState,
+    BiosConfigInfo, InstanceState, ManagedHostState, ManagedHostStateSnapshot, SetBootOrderInfo,
+    SetBootOrderState,
 };
 use state_controller::state_handler::{StateHandlerContext, StateHandlerError};
 
@@ -160,8 +161,9 @@ pub(super) async fn inspect_host_boot_config(
         });
     }
 
+    let enable_disk_boot = boot_disk_target(redfish_client, mh_snapshot).await?;
     let is_boot_order_setup = boot_interface
-        .run(|bi| redfish_client.is_boot_order_setup(bi))
+        .run(|bi| redfish_client.is_boot_order_setup_with_disk(bi, enable_disk_boot))
         .await
         .map_err(|e| redfish_error("is_boot_order_setup", e))?;
 
@@ -169,6 +171,68 @@ pub(super) async fn inspect_host_boot_config(
         is_bios_setup,
         is_boot_order_setup: Some(is_boot_order_setup),
     })
+}
+
+/// Disk boot state the boot-order write and check must enforce, or `None`
+/// when the current lifecycle state does not manage it.
+///
+/// Where `ForceRestart` also resets the DPUs, a released host reaches network
+/// boot before its DPU forwards traffic and falls through to the tenant OS on
+/// disk. Release takes the disk out of the boot order before its first reset,
+/// and `BootConfiguring` puts it back before the host returns to `Ready`.
+pub(super) async fn boot_disk_target(
+    redfish_client: &dyn Redfish,
+    mh_snapshot: &ManagedHostStateSnapshot,
+) -> Result<Option<bool>, StateHandlerError> {
+    let instance_deleted = mh_snapshot
+        .instance
+        .as_ref()
+        .is_some_and(|instance| instance.deleted.is_some());
+    if boot_disk_target_when(mh_snapshot, instance_deleted, false).is_none() {
+        return Ok(None);
+    }
+    let force_restart_warm = redfish_client
+        .is_force_restart_warm()
+        .await
+        .map_err(|e| redfish_error("is_force_restart_warm", e))?;
+    Ok(boot_disk_target_when(
+        mh_snapshot,
+        instance_deleted,
+        force_restart_warm,
+    ))
+}
+
+fn boot_disk_target_when(
+    mh_snapshot: &ManagedHostStateSnapshot,
+    instance_deleted: bool,
+    force_restart_warm: bool,
+) -> Option<bool> {
+    if force_restart_warm || !mh_snapshot.has_managed_dpus() {
+        return None;
+    }
+    match &mh_snapshot.managed_state {
+        ManagedHostState::Assigned {
+            instance_state: InstanceState::HostPlatformConfiguration { .. },
+        } if instance_deleted => {
+            // Only a pending desired boot interface sends the host through
+            // `BootConfiguring`, which turns disk boot back on.
+            if mh_snapshot
+                .host_snapshot
+                .config
+                .desired_boot_interface
+                .is_none()
+            {
+                tracing::warn!(
+                    machine_id = %mh_snapshot.host_snapshot.id,
+                    "Host has no desired boot interface; leaving disk boot enabled during release"
+                );
+                return None;
+            }
+            Some(false)
+        }
+        ManagedHostState::BootConfiguring { .. } => Some(true),
+        _ => None,
+    }
 }
 
 /// Check whether host BIOS or boot order needs remediation.
@@ -481,8 +545,10 @@ mod tests {
     use carbide_redfish::libredfish::{RedfishAuth, RedfishClientPool};
     use carbide_secrets::test_support::credentials::TestCredentialManager;
     use carbide_test_support::value_scenarios;
-    use model::machine_boot_interface::MachineBootInterface;
-    use model::test_support::machine_snapshot::managed_host_state_snapshot;
+    use config_version::Versioned;
+    use model::machine::{HostPlatformConfigurationState, ReadyBootConfigState};
+    use model::machine_boot_interface::{MachineBootInterface, MachineBootInterfaceTarget};
+    use model::test_support::machine_snapshot::{config_version, managed_host_state_snapshot};
     use state_controller::db_write_batch::DbWriteBatch;
 
     use super::*;
@@ -708,6 +774,81 @@ mod tests {
                     is_bios_setup: true,
                     is_boot_order_setup: None,
                 } => HostBootConfigDecision::Complete,
+            }
+        );
+    }
+
+    #[test]
+    fn boot_disk_target_follows_lifecycle_and_platform() {
+        struct Host {
+            state: ManagedHostState,
+            instance_deleted: bool,
+            force_restart_warm: bool,
+            has_dpus: bool,
+            has_desired_boot_interface: bool,
+        }
+
+        fn release() -> Host {
+            Host {
+                state: ManagedHostState::Assigned {
+                    instance_state: InstanceState::HostPlatformConfiguration {
+                        platform_config_state: HostPlatformConfigurationState::CheckHostConfig,
+                    },
+                },
+                instance_deleted: true,
+                force_restart_warm: false,
+                has_dpus: true,
+                has_desired_boot_interface: true,
+            }
+        }
+
+        fn boot_configuring() -> Host {
+            Host {
+                state: ManagedHostState::BootConfiguring {
+                    desired_version: config_version(1),
+                    desired_boot_interface: desired_boot_interface(),
+                    post_lock_verification_retry_count: 0,
+                    boot_config_state: ReadyBootConfigState::CheckHostConfig,
+                },
+                instance_deleted: false,
+                ..release()
+            }
+        }
+
+        fn desired_boot_interface() -> MachineBootInterfaceTarget {
+            MachineBootInterfaceTarget::MacOnly("10:00:00:00:00:01".parse().unwrap())
+        }
+
+        value_scenarios!(
+            run = |host: Host| {
+                let mut mh_snapshot = managed_host_state_snapshot();
+                mh_snapshot.managed_state = host.state;
+                if !host.has_dpus {
+                    mh_snapshot.dpu_snapshots.clear();
+                }
+                if host.has_desired_boot_interface {
+                    mh_snapshot.host_snapshot.config.desired_boot_interface = Some(Versioned {
+                        value: desired_boot_interface(),
+                        version: config_version(1),
+                    });
+                }
+                boot_disk_target_when(&mh_snapshot, host.instance_deleted, host.force_restart_warm)
+            };
+            "release turns disk boot off" {
+                release() => Some(false),
+            }
+
+            "BootConfiguring turns disk boot on" {
+                boot_configuring() => Some(true),
+            }
+
+            "disk boot is not managed" {
+                Host { force_restart_warm: true, ..release() } => None,
+                Host { force_restart_warm: true, ..boot_configuring() } => None,
+                Host { has_dpus: false, ..release() } => None,
+                Host { has_desired_boot_interface: false, ..release() } => None,
+                Host { instance_deleted: false, ..release() } => None,
+                Host { state: ManagedHostState::Ready, ..boot_configuring() } => None,
             }
         );
     }
